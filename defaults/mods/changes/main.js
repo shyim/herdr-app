@@ -1,4 +1,5 @@
 import { View, div } from "gpui-kit";
+import { phpLines } from "./php.js";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings } from "herdr";
 
@@ -128,11 +129,28 @@ export default class Changes extends View {
       const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
       lines = first < 0 ? [file.binary ? "Binary file changed" : "No text diff available"] : all.slice(first);
     }
-    if (key() === context && this.open === path) this.setLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line));
+    let versions;
+    if (/\.(?:php[345678]?|phtml|pht|phps)$/i.test(path)) {
+      // Read both complete versions so omitted context and removed lines retain
+      // their own multiline syntax state. Failed reads fall back to plain text.
+      const [before, after] = await Promise.all([
+        this.hasHead && !file.fresh
+          ? exec("git", [...READ, "show", `HEAD:${path}`], { cwd: root, on }).then(r => r.code === 0 ? r.stdout : null).catch(() => null)
+          : null,
+        readTextFile(`${root}/${path}`, { on }).catch(() => null),
+      ]);
+      const parse = text => text !== null && text.length <= 400000 && !text.includes("\0") ? phpLines(text) : [];
+      versions = { before: parse(before), after: parse(after) };
+    }
+    if (key() === context && this.open === path) this.setLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), versions);
   }
 
-  setLines(lines) {
+  setLines(lines, versions) {
     this.rows = diffRows(lines);
+    if (versions) for (const row of this.rows) {
+      const tokens = (row.kind === "-" ? versions.before : versions.after)[row.number - 1];
+      if (tokens?.map(token => token.text).join("") === row.text) row.tokens = tokens;
+    }
     this.diffWidth = Math.max(300, ...lines.map(line => line.length * 7 + 50));
   }
 
@@ -165,11 +183,14 @@ export default class Changes extends View {
     cx.notify();
   }
 
-  diffRow({ kind, number, text }, t) {
+  diffRow({ kind, number, text, tokens }, t) {
     if (kind === "@") return div().w_full().px(12).h(20).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
+    const colors = { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 };
     return h_flex().w_full().h(20).flex_none().gap(10).when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
       .child(div().w(30).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
-      .child(div().flex_1().min_w(0).truncate().child(text));
+      .child(tokens ? h_flex().flex_1().min_w(0).overflow_hidden().children(tokens.map(token =>
+        div().flex_none().text_color(colors[token.kind] ?? t.foreground).child(token.text)))
+        : div().flex_1().min_w(0).truncate().child(text));
   }
 
   render(cx) {
